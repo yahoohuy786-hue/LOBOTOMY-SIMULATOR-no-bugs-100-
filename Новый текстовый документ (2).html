@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>JS Voxel Engine</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+    <style>
+        body { margin: 0; overflow: hidden; user-select: none; background: #1a0505; transition: filter 0.2s; }
+        canvas { display: block; }
+        
+        /* Sanity Effect Overlay */
+        #insanity-overlay {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            pointer-events: none;
+            z-index: 5;
+            background: radial-gradient(circle, transparent 50%, rgba(255, 0, 0, 0.2) 100%);
+            mix-blend-mode: overlay;
+            opacity: 0.5;
+            transition: opacity 0.5s;
+        }
+
+        #crosshair {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            width: 4px;
+            height: 40px;
+            background: rgba(200, 200, 255, 0.9); /* Ice Pick Handle */
+            transform: translate(-50%, -50%) rotate(45deg);
+            pointer-events: none;
+            z-index: 10;
+            box-shadow: 0 0 5px cyan;
+        }
+        #crosshair::after {
+            content: '';
+            position: absolute;
+            top: 100%;
+            left: 50%;
+            width: 2px;
+            height: 10px;
+            background: red; /* Blood tip */
+            transform: translateX(-50%);
+        }
+
+        #ui {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: #ffcccc;
+            font-family: 'Courier New', monospace;
+            text-shadow: 2px 2px 0 #330000;
+            pointer-events: none;
+            z-index: 10;
+        }
+        
+        #instructions {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            color: #ffcccc;
+            background: rgba(50, 0, 0, 0.8);
+            border: 2px solid #800000;
+            padding: 20px;
+            text-align: center;
+            font-family: 'Courier New', monospace;
+            border-radius: 4px;
+            pointer-events: none;
+            transition: opacity 0.5s;
+            box-shadow: 0 0 20px rgba(255, 0, 0, 0.5);
+        }
+
+        #block-selector {
+            position: absolute;
+            bottom: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            display: flex;
+            gap: 15px;
+            pointer-events: none;
+            z-index: 10;
+        }
+        .slot {
+            width: 60px;
+            height: 60px;
+            border: 4px solid #550000;
+            background: #2b0000;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            font-weight: bold;
+            color: #ff9999;
+            font-family: 'Courier New', monospace;
+            font-size: 14px;
+            transition: all 0.2s;
+            position: relative;
+        }
+        .slot.active {
+            border-color: #ff3333;
+            transform: scale(1.1) translateY(-5px);
+            background: #440000;
+            box-shadow: 0 0 20px rgba(255, 0, 0, 0.6);
+            color: white;
+        }
+        /* Custom images for slots via CSS for style */
+        .slot::before {
+            content: '';
+            display: block;
+            width: 32px;
+            height: 32px;
+            image-rendering: pixelated;
+        }
+        #slot1::before { background: radial-gradient(#ff9999, #800000); border-radius: 50%; } /* Cortex */
+        #slot2::before { background: radial-gradient(#cccccc, #444444); border-radius: 4px; } /* Grey Matter */
+        #slot3::before { background: #eeeeee; border: 2px solid #ccc; } /* Skull */
+    </style>
+</head>
+<body>
+    <div id="insanity-overlay"></div>
+    <div id="crosshair"></div>
+    <div id="ui" class="text-sm">
+        <h1 class="text-xl font-bold mb-1" style="color: #ff3333;">LOBOTOMY VOXEL</h1>
+        <p>SANITY: <span id="sanity-val">100%</span></p>
+        <p>Procedure: <span id="action-text">None</span></p>
+        <p>FPS: <span id="fps">0</span></p>
+    </div>
+    
+    <div id="instructions">
+        <h2 class="text-2xl font-bold mb-2 text-red-500">INITIATE PROCEDURE</h2>
+        <p>WASD to Move | SPACE to Jump</p>
+        <p>SHIFT to Rush | C to Focus</p>
+        <p>L-Click: <span class="text-red-400">LOBOTOMIZE</span></p>
+        <p>R-Click: IMPLANT TISSUE</p>
+        <p>WARNING: Unstable Environment</p>
+    </div>
+
+    <div id="block-selector">
+        <div class="slot active" id="slot1">CORTEX</div>
+        <div class="slot" id="slot2">MATTER</div>
+        <div class="slot" id="slot3">BONE</div>
+    </div>
+
+    <!-- Import Three.js -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <script>
+        // --- Configuration: Lobotomy Edition ---
+        const WORLD_SIZE = 192;
+        const CHUNK_HEIGHT = 64;
+        const BLOCKS = {
+            AIR: 0,
+            CORTEX: 1, // Pink Brain
+            MATTER: 2, // Grey Matter
+            BONE: 3    // Skull/Bone
+        };
+
+        // --- Utils: Texture Generation (Organic/Fleshy) ---
+        function createPatternCanvas(type) {
+            const canvas = document.createElement('canvas');
+            canvas.width = 16;
+            canvas.height = 16;
+            const ctx = canvas.getContext('2d');
+            
+            // Random noise helper
+            const addNoise = (density, color) => {
+                for (let i = 0; i < density; i++) {
+                    const x = Math.floor(Math.random() * 16);
+                    const y = Math.floor(Math.random() * 16);
+                    ctx.fillStyle = color;
+                    ctx.globalAlpha = 0.3;
+                    ctx.fillRect(x, y, 1, 1);
+                    ctx.globalAlpha = 1.0;
+                }
+            };
+
+            if (type === 'cortex') { // Pink brain pattern
+                ctx.fillStyle = '#ff9999'; // Base Pink
+                ctx.fillRect(0,0,16,16);
+                
+                // Draw squiggles (gyri)
+                ctx.strokeStyle = '#cc6666';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.moveTo(2, 2);
+                ctx.bezierCurveTo(8, 0, 8, 16, 14, 14);
+                ctx.stroke();
+                
+                addNoise(20, '#800000');
+            } 
+            else if (type === 'matter') { // Grey matter
+                ctx.fillStyle = '#aaaaaa'; 
+                ctx.fillRect(0,0,16,16);
+                
+                // Veins
+                ctx.strokeStyle = '#884444';
+                ctx.beginPath();
+                ctx.moveTo(0, Math.random()*16);
+                ctx.lineTo(16, Math.random()*16);
+                ctx.stroke();
+                
+                addNoise(30, '#444444');
+            }
+            else if (type === 'bone') { // Skull
+                ctx.fillStyle = '#eeeeee';
+                ctx.fillRect(0,0,16,16);
+                addNoise(10, '#cccccc'); // Pits
+            }
+            else if (type === 'cortex_side') { // Dripping brain
+                ctx.fillStyle = '#aaaaaa'; // Grey matter base
+                ctx.fillRect(0,0,16,16);
+                
+                ctx.fillStyle = '#ff9999'; // Pink top
+                ctx.fillRect(0,0,16,6);
+                
+                // Drips
+                ctx.fillStyle = '#ff9999';
+                for(let i=0; i<4; i++) {
+                    ctx.fillRect(i*4 + 1, 6, 2, Math.random() * 4);
+                }
+                addNoise(15, '#600000');
+            }
+            
+            return canvas;
+        }
+
+        function createAtlas() {
+            const atlasSize = 128; // Increased to match 64x64 texture tiles
+            const canvas = document.createElement('canvas');
+            canvas.width = atlasSize;
+            canvas.height = atlasSize;
+            const ctx = canvas.getContext('2d');
+
+            const cortex = createPatternCanvas('cortex');
+            const cortexSide = createPatternCanvas('cortex_side'); 
+            const matter = createPatternCanvas('matter');
+            const bone = createPatternCanvas('bone');
+
+            // Texture Layout (2x2 Grid):
+            // (0,0) Cortex Top    (64,0) Bone
+            // (0,64) Cortex Side  (64,64) Matter
+            
+            // Draw images scaled explicitly to 64x64 to ensure fit
+            ctx.drawImage(cortex, 0, 0, 64, 64);       
+            ctx.drawImage(bone, 64, 0, 64, 64);         
+            ctx.drawImage(cortexSide, 0, 64, 64, 64);     
+            ctx.drawImage(matter, 64, 64, 64, 64);         
+
+            const texture = new THREE.CanvasTexture(canvas);
+            texture.magFilter = THREE.NearestFilter;
+            texture.minFilter = THREE.NearestFilter;
+            return texture;
+        }
+
+        // --- World Generation: Brain Shape ---
+        function pseudoNoise(x, z) {
+            // Weird organic undulation
+            return Math.sin(x / 20) * Math.sin(z / 20) * 8 + 
+                   Math.cos(x / 50 + z / 40) * 15 +
+                   Math.sin(x/10)*Math.cos(z/10)*3;
+        }
+
+        class VoxelWorld {
+            constructor() {
+                this.size = WORLD_SIZE;
+                this.height = CHUNK_HEIGHT;
+                this.data = new Uint8Array(this.size * this.height * this.size);
+                this.generateTerrain();
+                this.geometry = new THREE.BufferGeometry();
+                this.material = new THREE.MeshLambertMaterial({ map: createAtlas(), vertexColors: false });
+                this.mesh = new THREE.Mesh(this.geometry, this.material);
+                this.mesh.castShadow = true;
+                this.mesh.receiveShadow = true;
+                this.updateMesh();
+            }
+
+            getIndex(x, y, z) {
+                return (y * this.size * this.size) + (z * this.size) + x;
+            }
+
+            getBlock(x, y, z) {
+                if (x < 0 || x >= this.size || y < 0 || y >= this.height || z < 0 || z >= this.size) return BLOCKS.AIR;
+                return this.data[this.getIndex(x, y, z)];
+            }
+
+            setBlock(x, y, z, id) {
+                if (x < 0 || x >= this.size || y < 0 || y >= this.height || z < 0 || z >= this.size) return;
+                this.data[this.getIndex(x, y, z)] = id;
+            }
+
+            generateTerrain() {
+                for (let x = 0; x < this.size; x++) {
+                    for (let z = 0; z < this.size; z++) {
+                        const h = Math.max(1, Math.min(this.height - 1, Math.floor(pseudoNoise(x, z) + 32)));
+                        
+                        // "Skull" Layer at bottom
+                        for (let y = 0; y <= h; y++) {
+                            let id = BLOCKS.AIR;
+                            if (y === 0) id = BLOCKS.BONE; 
+                            else if (y < 10) id = BLOCKS.BONE; // Thick skull base
+                            else if (y < h - 2) id = BLOCKS.MATTER; // Grey matter inside
+                            else if (y <= h) id = BLOCKS.CORTEX; // Pink surface
+                            this.setBlock(x, y, z, id);
+                        }
+                    }
+                }
+            }
+
+            updateMesh() {
+                const positions = [];
+                const normals = [];
+                const uvs = [];
+                const indices = [];
+
+                // UV Mapping (Adjusted for Brain Atlas)
+                // CORTEX (Pink): Top=(0, 0.5->1.0), Side=(0, 0.0->0.5), Bot=(0.5, 0.0->0.5)
+                // MATTER: All=(0.5, 0.0->0.5)
+                // BONE: All=(0.5, 0.5->1.0)
+
+                const uvMap = {
+                    [BLOCKS.CORTEX]: {
+                        top: [0.0, 0.5, 0.5, 1.0],   
+                        side: [0.0, 0.0, 0.5, 0.5], 
+                        bottom: [0.5, 0.0, 1.0, 0.5] // Matter bottom
+                    },
+                    [BLOCKS.MATTER]: { all: [0.5, 0.0, 1.0, 0.5] }, // Reuse Dirt slot
+                    [BLOCKS.BONE]: { all: [0.5, 0.5, 1.0, 1.0] } // Reuse Stone slot
+                };
+
+                const getUVs = (block, face) => {
+                    const map = uvMap[block];
+                    if (!map) return [0,0,0,0];
+                    if (map.all) return map.all;
+                    if (face === 'top') return map.top;
+                    if (face === 'bottom') return map.bottom;
+                    return map.side;
+                };
+
+                let vertCount = 0;
+
+                for (let y = 0; y < this.height; y++) {
+                    for (let z = 0; z < this.size; z++) {
+                        for (let x = 0; x < this.size; x++) {
+                            const block = this.getBlock(x, y, z);
+                            if (block === BLOCKS.AIR) continue;
+
+                            if (this.getBlock(x + 1, y, z) === BLOCKS.AIR) addFace(x,y,z, 'right', block);
+                            if (this.getBlock(x - 1, y, z) === BLOCKS.AIR) addFace(x,y,z, 'left', block);
+                            if (this.getBlock(x, y + 1, z) === BLOCKS.AIR) addFace(x,y,z, 'top', block);
+                            if (this.getBlock(x, y - 1, z) === BLOCKS.AIR) addFace(x,y,z, 'bottom', block);
+                            if (this.getBlock(x, y, z + 1) === BLOCKS.AIR) addFace(x,y,z, 'front', block);
+                            if (this.getBlock(x, y, z - 1) === BLOCKS.AIR) addFace(x,y,z, 'back', block);
+                        }
+                    }
+                }
+
+                function addFace(x, y, z, face, block) {
+                    let v = [], n = [];
+                    if (face === 'right') { v = [1,0,1, 1,0,0, 1,1,0, 1,1,1]; n = [1,0,0]; } 
+                    else if (face === 'left') { v = [0,0,0, 0,0,1, 0,1,1, 0,1,0]; n = [-1,0,0]; } 
+                    else if (face === 'top') { v = [0,1,1, 1,1,1, 1,1,0, 0,1,0]; n = [0,1,0]; } 
+                    else if (face === 'bottom') { v = [0,0,0, 1,0,0, 1,0,1, 0,0,1]; n = [0,-1,0]; } 
+                    else if (face === 'front') { v = [1,0,1, 0,0,1, 0,1,1, 1,1,1]; n = [0,0,1]; } 
+                    else if (face === 'back') { v = [0,0,0, 1,0,0, 1,1,0, 0,1,0]; n = [0,0,-1]; }
+
+                    const base = vertCount;
+                    for(let i=0; i<12; i+=3) {
+                        positions.push(v[i] + x, v[i+1] + y, v[i+2] + z);
+                        normals.push(n[0], n[1], n[2]);
+                    }
+
+                    const [uMin, vMin, uMax, vMax] = getUVs(block, face);
+                    const inset = 0.005; // 0.5% margin to prevent bleeding
+                    uvs.push(uMin+inset, vMin+inset, uMax-inset, vMin+inset, uMax-inset, vMax-inset, uMin+inset, vMax-inset);
+                    
+                    indices.push(base, base+1, base+2, base, base+2, base+3);
+                    vertCount += 4;
+                }
+
+                this.geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+                this.geometry.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+                this.geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+                this.geometry.setIndex(indices);
+                this.geometry.computeBoundingSphere();
+            }
+        }
+
+        // --- Init ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x330000); // Dark red sky
+        scene.fog = new THREE.Fog(0x330000, 40, 80);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 150);
+        const renderer = new THREE.WebGLRenderer({ antialias: false });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        document.body.appendChild(renderer.domElement);
+
+        const ambientLight = new THREE.AmbientLight(0xffaaaa, 0.4); // Reddish ambient
+        scene.add(ambientLight);
+        
+        const sunLight = new THREE.DirectionalLight(0xffffff, 0.7);
+        sunLight.position.set(WORLD_SIZE/2 + 20, 80, WORLD_SIZE/2 + 20);
+        sunLight.castShadow = true;
+        sunLight.shadow.mapSize.width = 2048;
+        sunLight.shadow.mapSize.height = 2048;
+        scene.add(sunLight);
+
+        const world = new VoxelWorld();
+        scene.add(world.mesh);
+
+        // --- Physics & Controls ---
+        const player = {
+            pos: new THREE.Vector3(WORLD_SIZE/2, 50, WORLD_SIZE/2),
+            vel: new THREE.Vector3(),
+            speed: 5.0,
+            jump: 12.0,
+            gravity: 30.0,
+            height: 1.6,
+            width: 0.3,
+            onGround: false,
+            block: BLOCKS.CORTEX
+        };
+
+        const keys = {};
+        document.addEventListener('keydown', e => keys[e.code] = true);
+        document.addEventListener('keyup', e => keys[e.code] = false);
+
+        // Pointer Lock
+        const instructions = document.getElementById('instructions');
+        document.body.addEventListener('click', () => {
+            document.body.requestPointerLock();
+        });
+        document.addEventListener('pointerlockchange', () => {
+            if (document.pointerLockElement === document.body) {
+                instructions.style.opacity = '0';
+            } else {
+                instructions.style.opacity = '1';
+            }
+        });
+        document.addEventListener('mousemove', (e) => {
+            if (document.pointerLockElement === document.body) {
+                camera.rotation.y -= e.movementX * 0.002;
+                camera.rotation.x -= e.movementY * 0.002;
+                camera.rotation.x = Math.max(-1.5, Math.min(1.5, camera.rotation.x));
+            }
+        });
+
+        // Block Selecting
+        document.addEventListener('keydown', (e) => {
+            if (e.code === 'Digit1') setSlot(1, BLOCKS.CORTEX);
+            if (e.code === 'Digit2') setSlot(2, BLOCKS.MATTER);
+            if (e.code === 'Digit3') setSlot(3, BLOCKS.BONE);
+        });
+
+        function setSlot(num, id) {
+            document.querySelectorAll('.slot').forEach(s => s.classList.remove('active'));
+            document.getElementById('slot'+num).classList.add('active');
+            player.block = id;
+        }
+
+        // --- LOBOTOMY MECHANICS ---
+        let sanity = 100;
+        let shakeIntensity = 0;
+        let baseFov = 75;
+
+        function triggerLobotomyEffect() {
+            // Visual chaos
+            sanity = Math.max(0, sanity - 2);
+            document.getElementById('sanity-val').innerText = sanity + '%';
+            
+            // Random effect
+            const type = Math.floor(Math.random() * 4);
+            const text = document.getElementById('action-text');
+            
+            if (type === 0) {
+                text.innerText = "CRANIAL PRESSURE DROP";
+                baseFov = 120; // Zoom out
+                shakeIntensity = 0.5;
+            } else if (type === 1) {
+                text.innerText = "VISUAL CORTEX ERROR";
+                scene.background.setHex(Math.random() * 0xffffff); // Random sky color
+                shakeIntensity = 0.2;
+            } else if (type === 2) {
+                text.innerText = "MEMORY LEAK";
+                baseFov = 40; // Zoom in
+                shakeIntensity = 0.5;
+            } else {
+                text.innerText = "TISSUE EXTRACTED";
+                shakeIntensity = 0.3;
+            }
+
+            // Reset FOV slowly in animate loop
+        }
+
+        const raycaster = new THREE.Raycaster();
+        const center = new THREE.Vector2(0,0);
+        document.addEventListener('mousedown', (e) => {
+            if (document.pointerLockElement !== document.body) return;
+            raycaster.setFromCamera(center, camera);
+            const intersects = raycaster.intersectObject(world.mesh);
+            
+            if (intersects.length > 0 && intersects[0].distance < 6) {
+                const p = intersects[0].point;
+                const n = intersects[0].face.normal;
+                
+                const dX = p.x - n.x * 0.1;
+                const dY = p.y - n.y * 0.1;
+                const dZ = p.z - n.z * 0.1;
+                
+                if (e.button === 0) { // Left: Lobotomize
+                    const block = world.getBlock(Math.floor(dX), Math.floor(dY), Math.floor(dZ));
+                    if (block !== BLOCKS.AIR) {
+                        world.setBlock(Math.floor(dX), Math.floor(dY), Math.floor(dZ), BLOCKS.AIR);
+                        world.updateMesh();
+                        triggerLobotomyEffect();
+                        
+                        // Particle burst (simulated via 3 small cubes)
+                        // Note: For simplicity in single file, skipping complex particle system, 
+                        // relying on screen shake and text feedback.
+                    }
+                } else if (e.button === 2) { // Right: Place
+                    const pX = Math.floor(p.x + n.x * 0.1);
+                    const pY = Math.floor(p.y + n.y * 0.1);
+                    const pZ = Math.floor(p.z + n.z * 0.1);
+                    
+                    const playerBox = new THREE.Box3(
+                        new THREE.Vector3(player.pos.x - player.width, player.pos.y, player.pos.z - player.width),
+                        new THREE.Vector3(player.pos.x + player.width, player.pos.y + player.height, player.pos.z + player.width)
+                    );
+                    const blockBox = new THREE.Box3(new THREE.Vector3(pX, pY, pZ), new THREE.Vector3(pX+1, pY+1, pZ+1));
+                    
+                    if (!playerBox.intersectsBox(blockBox)) {
+                        world.setBlock(pX, pY, pZ, player.block);
+                        world.updateMesh();
+                    }
+                }
+            }
+        });
+
+        // --- Physics Logic ---
+        function checkCollision(pos) {
+            const w = player.width;
+            const xMin = Math.floor(pos.x - w), xMax = Math.floor(pos.x + w);
+            const yMin = Math.floor(pos.y), yMax = Math.floor(pos.y + player.height - 0.01);
+            const zMin = Math.floor(pos.z - w), zMax = Math.floor(pos.z + w);
+
+            for (let x = xMin; x <= xMax; x++) {
+                for (let y = yMin; y <= yMax; y++) {
+                    for (let z = zMin; z <= zMax; z++) {
+                        if (world.getBlock(x, y, z) !== BLOCKS.AIR) return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        let lastTime = performance.now();
+        let frames = 0, lastFpsTime = 0;
+
+        function animate() {
+            requestAnimationFrame(animate);
+            
+            const time = performance.now();
+            const delta = Math.min((time - lastTime) / 1000, 0.05);
+            lastTime = time;
+
+            // Sanity Recovery / Effects
+            if (Math.abs(camera.fov - 75) > 0.1) {
+                camera.fov += (75 - camera.fov) * 0.05; // Lerp back to 75
+                camera.updateProjectionMatrix();
+            } else {
+                camera.fov = 75;
+            }
+            
+            // Apply FOV shock if needed
+            if (baseFov !== 75) {
+                camera.fov = baseFov;
+                baseFov = baseFov + (75 - baseFov) * 0.1; // Decay shock
+                camera.updateProjectionMatrix();
+            }
+
+            // Screen Shake
+            if (shakeIntensity > 0) {
+                camera.rotation.z = (Math.random() - 0.5) * shakeIntensity;
+                camera.rotation.x += (Math.random() - 0.5) * shakeIntensity * 0.5;
+                shakeIntensity *= 0.9;
+                if (shakeIntensity < 0.01) {
+                    shakeIntensity = 0;
+                    camera.rotation.z = 0;
+                }
+            }
+            
+            // Pulsing Red Overlay based on Sanity
+            const overlay = document.getElementById('insanity-overlay');
+            const pulse = Math.sin(time / 200) * 0.2 + 0.5; // 0.3 to 0.7
+            const insanityLevel = (100 - sanity) / 100; // 0 to 1
+            overlay.style.opacity = (pulse * insanityLevel * 0.8).toFixed(2);
+
+
+            // FPS
+            frames++;
+            if (time - lastFpsTime >= 1000) {
+                document.getElementById('fps').innerText = frames;
+                frames = 0;
+                lastFpsTime = time;
+            }
+
+            // Input
+            const moveSpeed = keys['ShiftLeft'] ? player.speed * 1.8 : player.speed;
+            const dir = new THREE.Vector3();
+            const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+            forward.y = 0; forward.normalize();
+            const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+            right.y = 0; right.normalize();
+
+            if (keys['KeyW']) dir.add(forward);
+            if (keys['KeyS']) dir.sub(forward);
+            if (keys['KeyD']) dir.add(right);
+            if (keys['KeyA']) dir.sub(right);
+            if (dir.lengthSq() > 0) dir.normalize();
+
+            if (keys['KeyC'] || keys['ControlLeft']) {
+                player.height = 1.2;
+                player.speed *= 0.6;
+            } else {
+                player.height = 1.6;
+            }
+
+            player.vel.x = dir.x * moveSpeed;
+            player.vel.z = dir.z * moveSpeed;
+            
+            if (keys['Space'] && player.onGround) {
+                player.vel.y = player.jump;
+                player.onGround = false;
+            }
+
+            player.vel.y -= player.gravity * delta;
+
+            let testPos = player.pos.clone();
+            testPos.x += player.vel.x * delta;
+            if (checkCollision(testPos)) {
+                player.vel.x = 0;
+            } else {
+                player.pos.x = testPos.x;
+            }
+
+            testPos = player.pos.clone();
+            testPos.z += player.vel.z * delta;
+            if (checkCollision(testPos)) {
+                player.vel.z = 0;
+            } else {
+                player.pos.z = testPos.z;
+            }
+
+            testPos = player.pos.clone();
+            testPos.y += player.vel.y * delta;
+            if (checkCollision(testPos)) {
+                if (player.vel.y < 0) { 
+                    player.pos.y = Math.ceil(testPos.y); 
+                    player.onGround = true;
+                } else { 
+                    player.pos.y = Math.floor(testPos.y); 
+                }
+                player.vel.y = 0;
+            } else {
+                player.pos.y = testPos.y;
+                player.onGround = false;
+            }
+
+            if (player.pos.y < -20) {
+                player.pos.set(WORLD_SIZE/2, 40, WORLD_SIZE/2);
+                player.vel.set(0,0,0);
+            }
+
+            camera.position.copy(player.pos);
+            camera.position.y += player.height - 0.15; 
+
+            renderer.render(scene, camera);
+        }
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        const startX = Math.floor(player.pos.x);
+        const startZ = Math.floor(player.pos.z);
+        let startY = CHUNK_HEIGHT;
+        while(startY > 0 && world.getBlock(startX, startY, startZ) === BLOCKS.AIR) {
+            startY--;
+        }
+        player.pos.y = startY + 2;
+
+        animate();
+
+    </script>
+</body>
+</html>
